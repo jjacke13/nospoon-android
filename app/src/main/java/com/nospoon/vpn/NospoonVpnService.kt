@@ -6,10 +6,12 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Intent
 import android.net.VpnService
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.os.PowerManager
+import android.system.OsConstants
 import android.util.Log
 import com.hyperdht.DhtException
 import com.hyperdht.DhtOptions
@@ -262,10 +264,12 @@ class NospoonVpnService : VpnService() {
             builder.addDnsServer("8.8.8.8")
             Log.d(TAG, "Full tunnel mode")
         } else {
+            builder.allowFamily(OsConstants.AF_INET6)
             builder.addRoute(subnetAddress(ip, prefix), prefix)
             Log.d(TAG, "Subnet mode: ${subnetAddress(ip, prefix)}/$prefix")
         }
 
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) builder.setMetered(false)
         val pfd = builder.establish()
         if (pfd == null) {
             Log.e(TAG, "Failed to establish VPN interface")

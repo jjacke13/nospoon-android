@@ -2,6 +2,7 @@ package com.nospoon.vpn
 
 import android.app.Application
 import android.net.VpnService
+import android.os.Build
 import android.os.ParcelFileDescriptor
 import org.json.JSONObject
 import org.junit.Assert.*
@@ -19,7 +20,7 @@ import org.robolectric.util.ReflectionHelpers
 @Config(sdk = [26, 27, 35], application = Application::class, shadows = [CapturingVpnBuilder::class])
 class VpnBlockingTest {
     @Test
-    fun bothRoutingModesRequestBlockingTunBeforeEstablish() {
+    fun bothRoutingModesApplyTunPolicyBeforeEstablish() {
         val controller = Robolectric.buildService(NospoonVpnService::class.java).create()
         try {
             val establish = NospoonVpnService::class.java.getDeclaredMethod("establishVpn", JSONObject::class.java)
@@ -28,6 +29,10 @@ class VpnBlockingTest {
                 CapturingVpnBuilder.blocking = null
                 establish.invoke(controller.get(), JSONObject().put("fullTunnel", fullTunnel))
                 assertEquals(true, CapturingVpnBuilder.blocking)
+                assertEquals(!fullTunnel, CapturingVpnBuilder.allowIPv6)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    assertEquals(false, CapturingVpnBuilder.metered)
+                }
             }
         } finally {
             controller.destroy()
@@ -57,10 +62,16 @@ class CapturingVpnBuilder {
     fun establish(): ParcelFileDescriptor? {
         val config = ReflectionHelpers.getField<Any>(builder, "mConfig")
         blocking = ReflectionHelpers.getField(config, "blocking")
+        allowIPv6 = ReflectionHelpers.getField(config, "allowIPv6")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            metered = ReflectionHelpers.getField(config, "isMetered")
+        }
         return null // Capture builder settings without creating a real VPN or opening sockets.
     }
 
     companion object {
         var blocking: Boolean? = null
+        var allowIPv6: Boolean? = null
+        var metered: Boolean? = null
     }
 }
