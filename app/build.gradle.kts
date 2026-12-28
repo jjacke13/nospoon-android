@@ -64,6 +64,11 @@ android {
     }
 
     buildTypes {
+        debug {
+            applicationIdSuffix = ".debug"
+            versionNameSuffix = "-debug"
+        }
+
         release {
             // R8 minify + resource shrink for size reduction. Kotlin
             // coroutines, JNI methods, and the
