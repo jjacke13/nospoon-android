@@ -63,6 +63,7 @@ open class NospoonVpnService : VpnService() {
         const val TAG = "NospoonVPN"
         const val ACTION_START = "com.nospoon.vpn.START"
         const val ACTION_STOP = "com.nospoon.vpn.STOP"
+        const val EXTRA_REQUEST = "request"
         const val EXTRA_CONFIG_ID = "configId"
         const val EXTRA_CONFIG_JSON = "configJson"
         const val NOTIFICATION_ID = 1
@@ -96,6 +97,7 @@ open class NospoonVpnService : VpnService() {
     private var wakeLock: PowerManager.WakeLock? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        ConnectionStateRepository.received(intent?.getStringExtra(EXTRA_REQUEST))
         when (intent?.action) {
             ACTION_START -> {
                 val configJson = intent.getStringExtra(EXTRA_CONFIG_JSON)

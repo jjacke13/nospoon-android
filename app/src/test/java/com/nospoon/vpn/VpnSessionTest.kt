@@ -67,6 +67,31 @@ class VpnSessionTest {
         assertTrue(notifications.activeNotifications.isEmpty())
     }
 
+    @Test fun deletingQueuedReplacementStopsItBeforePublication() {
+        val a = VpnConfig(name = "Old", server = "A")
+        val b = VpnConfig(name = "Next", server = "B")
+        VpnConfigRepository(service).apply { save(a); save(b) }
+        start(a, 1)
+        val screen = Robolectric.buildActivity(MainActivity::class.java).setup()
+        try {
+            val activity = screen.get()
+            ReflectionHelpers.setField(activity, "pendingConfigId", b.id)
+            ReflectionHelpers.callInstanceMethod<Unit>(activity, "startVpnService")
+            val queued = shadowOf(activity).nextStartedService
+            assertEquals(b.id, queued.getStringExtra(NospoonVpnService.EXTRA_CONFIG_ID))
+            assertEquals(b.id, ConnectionStateRepository.selectedId)
+            activity.onConfigDeleted(b.id)
+            val stop = shadowOf(activity).nextStartedService
+            assertEquals(NospoonVpnService.ACTION_STOP, stop?.action)
+            service.onStartCommand(queued, 0, 2)
+            assertNull(ConnectionStateRepository.selectedId)
+            service.onStartCommand(stop, 0, 3)
+            assertNull(ConnectionStateRepository.state.value.configId)
+        } finally {
+            screen.pause().stop().destroy()
+        }
+    }
+
     @Test fun recreatedActivityShowsActiveNameAndStopsOnDelete() {
         val config = VpnConfig(name = "Home", server = "A")
         VpnConfigRepository(service).save(config)
@@ -80,7 +105,10 @@ class VpnSessionTest {
             val activity = screen.get()
             assertEquals("Home", activity.findViewById<TextView>(R.id.statusDetail).text.toString())
             activity.onConfigClick(config)
-            assertEquals(NospoonVpnService.ACTION_STOP, shadowOf(activity).nextStartedService?.action)
+            val stop = shadowOf(activity).nextStartedService
+            assertEquals(NospoonVpnService.ACTION_STOP, stop?.action)
+            service.onStartCommand(stop, 0, 2)
+            start(config, 3)
             activity.onConfigDeleted(config.id)
             assertEquals(NospoonVpnService.ACTION_STOP, shadowOf(activity).nextStartedService?.action)
         } finally {

@@ -198,7 +198,7 @@ class MainActivity : AppCompatActivity(),
     // --- Config list callbacks ---
 
     override fun onConfigClick(config: VpnConfig) {
-        if (ConnectionStateRepository.state.value.configId == config.id) disconnect()
+        if (ConnectionStateRepository.selectedId == config.id) disconnect()
         else connectWithConfig(config)
     }
 
@@ -222,7 +222,7 @@ class MainActivity : AppCompatActivity(),
     override fun onConfigDeleted(configId: String) {
         val deleted = repository.getById(configId) ?: return
         if (pendingConfigId == configId) pendingConfigId = null
-        if (ConnectionStateRepository.state.value.configId == configId) disconnect()
+        if (ConnectionStateRepository.selectedId == configId) disconnect()
         repository.delete(configId)
         adapter.updateData(repository.loadAll())
         updateEmptyState()
@@ -336,14 +336,19 @@ class MainActivity : AppCompatActivity(),
             putExtra(NospoonVpnService.EXTRA_CONFIG_ID, id)
             putExtra(NospoonVpnService.EXTRA_CONFIG_JSON, config.toJson().toString())
         }
-        startForegroundService(intent)
+        sendCommand(intent, id)
     }
 
     private fun disconnect() {
-        startService(Intent(this, NospoonVpnService::class.java).apply {
-            action = NospoonVpnService.ACTION_STOP
-        })
+        sendCommand(Intent(this, NospoonVpnService::class.java).setAction(NospoonVpnService.ACTION_STOP), null)
         pendingConfigId = null
+    }
+
+    private fun sendCommand(intent: Intent, configId: String?) {
+        val token = java.util.UUID.randomUUID().toString()
+        intent.putExtra(NospoonVpnService.EXTRA_REQUEST, token)
+        val component = if (configId == null) startService(intent) else startForegroundService(intent)
+        if (component != null) ConnectionStateRepository.requested(token, configId)
     }
 
     private fun updateConnectionUI(session: VpnSession) {

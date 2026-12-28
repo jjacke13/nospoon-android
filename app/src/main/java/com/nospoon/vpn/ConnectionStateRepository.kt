@@ -25,6 +25,22 @@ object ConnectionStateRepository {
     /** Read-only view of the current state. */
     val state: StateFlow<VpnSession> = _state.asStateFlow()
 
+    // Main-thread only. Route taps against the latest queued command while Android
+    // delivers it. Only the service publishes visible state, even across rotation.
+    private data class Request(val token: String, val configId: String?)
+    private var pending: Request? = null
+
+    val selectedId: String?
+        get() = pending.let { if (it == null) state.value.configId else it.configId }
+
+    fun requested(token: String, configId: String?) {
+        pending = Request(token, configId)
+    }
+
+    fun received(token: String?) {
+        if (pending?.token == token) pending = null
+    }
+
     /** Service-side: publish a new state. Safe to call from any thread. */
     fun update(newState: ConnectionState, configId: String?) {
         _state.value = VpnSession(newState, configId)
