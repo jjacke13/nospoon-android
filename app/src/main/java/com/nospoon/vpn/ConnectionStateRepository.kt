@@ -4,6 +4,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
+data class VpnSession(val state: ConnectionState, val configId: String?)
+
 /**
  * Process-singleton repository for [ConnectionState]. The VPN service
  * updates it; the UI collects it via `lifecycleScope.launch { ... }`.
@@ -18,13 +20,13 @@ import kotlinx.coroutines.flow.asStateFlow
  * seed its initial UI.
  */
 object ConnectionStateRepository {
-    private val _state = MutableStateFlow<ConnectionState>(ConnectionState.Disconnected)
+    private val _state = MutableStateFlow(VpnSession(ConnectionState.Disconnected, null))
 
     /** Read-only view of the current state. */
-    val state: StateFlow<ConnectionState> = _state.asStateFlow()
+    val state: StateFlow<VpnSession> = _state.asStateFlow()
 
     /** Service-side: publish a new state. Safe to call from any thread. */
-    fun update(newState: ConnectionState) {
-        _state.value = newState
+    fun update(newState: ConnectionState, configId: String?) {
+        _state.value = VpnSession(newState, configId)
     }
 }

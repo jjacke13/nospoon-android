@@ -18,6 +18,7 @@ import com.hyperdht.DhtOptions
 import com.hyperdht.HyperDHT
 import com.hyperdht.KeyPair
 import com.hyperdht.Stream
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.GlobalScope
@@ -28,9 +29,12 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.job
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Foreground VPN service that bridges the Android TUN device to a remote
@@ -53,12 +57,13 @@ import java.io.FileOutputStream
  *   we close the current stream, the outer reconnect loop opens a fresh
  *   one, and the underlying UDP socket is rebound by the wrapper.
  */
-class NospoonVpnService : VpnService() {
+open class NospoonVpnService : VpnService() {
 
     companion object {
         const val TAG = "NospoonVPN"
         const val ACTION_START = "com.nospoon.vpn.START"
         const val ACTION_STOP = "com.nospoon.vpn.STOP"
+        const val EXTRA_CONFIG_ID = "configId"
         const val EXTRA_CONFIG_JSON = "configJson"
         const val NOTIFICATION_ID = 1
         const val CHANNEL_ID = "nospoon_vpn"
@@ -85,13 +90,8 @@ class NospoonVpnService : VpnService() {
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private var scope: CoroutineScope? = null
-    private var dht: HyperDHT? = null
-
-    // The currently-active stream.  Read by the tun→stream pump; replaced
-    // by the reconnect loop on every new connection.
-    @Volatile private var activeStream: Stream? = null
-
+    @Volatile private var scope: CoroutineScope? = null
+    private var activeConfigId: String? = null
     private var vpnInterface: ParcelFileDescriptor? = null
     private var wakeLock: PowerManager.WakeLock? = null
 
@@ -107,12 +107,13 @@ class NospoonVpnService : VpnService() {
                     return START_NOT_STICKY
                 }
                 if (!config.has("server")) return START_NOT_STICKY
-                startVpn(config)
+                val configId = intent.getStringExtra(EXTRA_CONFIG_ID) ?: return START_NOT_STICKY
+                startVpn(config, configId, startId)
                 // A connection must be selected manually; there is no session restore path.
                 return START_NOT_STICKY
             }
             ACTION_STOP -> {
-                cleanup()
+                cleanup(startId)
                 return START_NOT_STICKY
             }
         }
@@ -125,8 +126,14 @@ class NospoonVpnService : VpnService() {
     }
 
     override fun onRevoke() {
-        cleanup()
-        super.onRevoke()
+        // Android may revoke from a Binder thread.
+        val revoked = scope
+        mainHandler.post {
+            if (revoked != null && scope === revoked) {
+                cleanup()
+                super.onRevoke()
+            }
+        }
     }
 
     // ─────────────────────────────────────────────────────────────────
@@ -180,15 +187,10 @@ class NospoonVpnService : VpnService() {
             .notify(NOTIFICATION_ID, buildNotification(text))
     }
 
-    /**
-     * Publish a new state to [ConnectionStateRepository] and refresh the
-     * foreground notification to match. Safe to call from any thread —
-     * notification update is hopped to the main looper.
-     */
+    // Service lifecycle, status and TUN ownership are serialized on the main looper.
     private fun setStatus(state: ConnectionState) {
-        ConnectionStateRepository.update(state)
-        val text = stateToText(state)
-        mainHandler.post { updateNotification(text) }
+        ConnectionStateRepository.update(state, activeConfigId)
+        if (state != ConnectionState.Disconnected) updateNotification(stateToText(state))
     }
 
     /** Localized presentation string for a given [ConnectionState]. */
@@ -204,12 +206,9 @@ class NospoonVpnService : VpnService() {
     // VPN lifecycle
     // ─────────────────────────────────────────────────────────────────
 
-    private fun startVpn(config: JSONObject) {
-        if (scope != null) {
-            Log.d(TAG, "Cleaning up previous connection before restart")
-            cleanup()
-        }
-
+    private fun startVpn(config: JSONObject, configId: String, startId: Int) {
+        disposeSession()
+        activeConfigId = configId
         startForegroundNotification()
         setStatus(ConnectionState.Connecting)
 
@@ -230,11 +229,13 @@ class NospoonVpnService : VpnService() {
         s.launch {
             try {
                 runVpnLoop(config)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Log.e(TAG, "VPN loop crashed: ${e.javaClass.simpleName}: ${e.message}", e)
-                setStatus(ConnectionState.Error(translateError(e)))
+                mainHandler.post { if (scope === s) setStatus(ConnectionState.Error(translateError(e))) }
             } finally {
-                mainHandler.post { cleanup() }
+                mainHandler.post { if (scope === s) cleanup(startId) }
             }
         }
     }
@@ -297,7 +298,7 @@ class NospoonVpnService : VpnService() {
      *   5. On stream close (peer disconnect, network change), keep the
      *      VpnService TUN alive and just reconnect the SecretStream.
      */
-    private suspend fun runVpnLoop(config: JSONObject) = coroutineScope {
+    internal open suspend fun runVpnLoop(config: JSONObject): Unit = coroutineScope {
         val serverPk = hexToBytes(config.getString("server"))
         val seedBytes = config.optString("seed", "")
             .takeIf { it.isNotEmpty() }
@@ -342,7 +343,10 @@ class NospoonVpnService : VpnService() {
         }
 
         var dhtNode = makeDht()
-        dht = dhtNode
+        // Each loop closes its own native resources after its children have stopped.
+        coroutineContext.job.invokeOnCompletion { closeDhtAsync(dhtNode) }
+        val activeStream = AtomicReference<Stream?>()
+        var tun: ParcelFileDescriptor? = null
         dhtNode.start()
         Log.i(TAG, "DHT listening on port ${dhtNode.port} — bootstrapping (no VPN yet)")
         dhtNode.awaitBootstrapped()
@@ -358,6 +362,8 @@ class NospoonVpnService : VpnService() {
             val s = try {
                 Log.i(TAG, "Connecting to server...")
                 dhtNode.connect(serverPk)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: DhtException) {
                 Log.w(TAG, "Connect failed: ${e.code} ${e.message}")
                 null
@@ -374,8 +380,11 @@ class NospoonVpnService : VpnService() {
 
                     // Phase 2: first successful connect → bring up the TUN.
                     // Subsequent reconnects keep the existing interface.
-                    if (vpnInterface == null) {
-                        if (!establishVpn(config)) {
+                    if (tun == null) {
+                        tun = withContext(Dispatchers.Main.immediate) {
+                            if (establishVpn(config)) vpnInterface else null
+                        }
+                        if (tun == null) {
                             Log.e(TAG, "VPN establish failed after first connect — aborting")
                             try { s.close() } catch (_: Exception) {}
                             break
@@ -386,8 +395,8 @@ class NospoonVpnService : VpnService() {
                         // to whatever stream is currently active; drops
                         // while activeStream is null (between reconnects).
                         // Cancellation comes via closing vpnInterface in
-                        // cleanup(), which makes the blocking read() throw.
-                        val pfd = vpnInterface!!
+                        // disposeSession(), which makes the blocking read() throw.
+                        val pfd = tun
                         tunReaderJob = launch {
                             val tunIn = FileInputStream(pfd.fileDescriptor)
                             val readBuf = ByteArray(64 * 1024)  // > any plausible MTU
@@ -404,7 +413,7 @@ class NospoonVpnService : VpnService() {
                                     break
                                 }
                                 if (n == 0) continue  // shouldn't happen on a blocking fd, but tolerate
-                                val cur = activeStream
+                                val cur = activeStream.get()
                                 if (cur == null) continue  // drop while reconnecting
                                 if (packetCount < 5L || packetCount % 200L == 0L) {
                                     Log.d(TAG, "tun→stream: $n bytes (#${packetCount + 1})")
@@ -419,17 +428,19 @@ class NospoonVpnService : VpnService() {
                         }
                     }
 
-                    activeStream = s
-                    setStatus(ConnectionState.Connected)
+                    activeStream.set(s)
+                    withContext(Dispatchers.Main.immediate) { setStatus(ConnectionState.Connected) }
                     retryMs = INITIAL_RETRY_MS
 
-                    forwardStreamToTun(s, vpnInterface!!)  // suspends until stream ends
+                    forwardStreamToTun(s, tun)  // suspends until stream ends
 
                     Log.i(TAG, "Stream closed")
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     Log.w(TAG, "Forward error: ${e.message}")
                 } finally {
-                    activeStream = null
+                    activeStream.set(null)
                     try { s.close() } catch (_: Exception) {}
                 }
             } else {
@@ -437,26 +448,17 @@ class NospoonVpnService : VpnService() {
                 if (consecutiveFailures >= MAX_FAILURES_BEFORE_RESTART && isActive) {
                     Log.w(TAG, "$consecutiveFailures consecutive connect failures — " +
                             "rebuilding DHT (UDP socket likely on a dead interface)")
-                    setStatus(ConnectionState.Reconnecting)
+                    withContext(Dispatchers.Main.immediate) { setStatus(ConnectionState.Reconnecting) }
 
                     val oldDht = dhtNode
                     dhtNode = makeDht()
-                    dht = dhtNode
+                    closeDhtAsync(oldDht)
                     dhtNode.start()
                     Log.i(TAG, "Bootstrapping replacement DHT...")
                     dhtNode.awaitBootstrapped()
                     Log.i(TAG, "Replacement DHT bootstrapped on port ${dhtNode.port}")
                     installNetChangeLogger(dhtNode)
                     protectDhtSockets(dhtNode)
-
-                    // Tear down the old DHT off the loop thread (close()
-                    // does runBlocking internally).  Fire-and-forget.
-                    @Suppress("OPT_IN_USAGE")
-                    GlobalScope.launch(Dispatchers.IO) {
-                        try { oldDht.close() } catch (e: Exception) {
-                            Log.w(TAG, "old dht.close error: ${e.message}")
-                        }
-                    }
 
                     consecutiveFailures = 0
                     retryMs = INITIAL_RETRY_MS
@@ -466,7 +468,7 @@ class NospoonVpnService : VpnService() {
 
             if (!isActive) break
 
-            setStatus(ConnectionState.Reconnecting)
+            withContext(Dispatchers.Main.immediate) { setStatus(ConnectionState.Reconnecting) }
             val jitter = (Math.random() * 1000).toLong()
             delay(retryMs + jitter)
             retryMs = (retryMs * 2).coerceAtMost(MAX_RETRY_MS)
@@ -516,39 +518,33 @@ class NospoonVpnService : VpnService() {
     // Cleanup
     // ─────────────────────────────────────────────────────────────────
 
-    private fun cleanup() {
-        // Order matters: cancel coroutines first so they don't try to use
-        // resources we're about to free.
-        scope?.cancel()
-        scope = null
-
-        try { activeStream?.close() } catch (_: Exception) {}
-        activeStream = null
-
-        // dht.close() does runBlocking internally — must run off the main
-        // thread.  Hand it off; it's fire-and-forget.
-        val d = dht
-        dht = null
-        if (d != null) {
-            @Suppress("OPT_IN_USAGE")
-            GlobalScope.launch(Dispatchers.IO) {
-                try { d.close() } catch (e: Exception) {
-                    Log.w(TAG, "dht.close error: ${e.message}")
-                }
+    @Suppress("OPT_IN_USAGE")
+    private fun closeDhtAsync(node: HyperDHT) {
+        GlobalScope.launch(Dispatchers.IO) {
+            try { node.close() } catch (e: Exception) {
+                Log.w(TAG, "dht.close error: ${e.message}")
             }
         }
+    }
 
-        // Closing vpnInterface unblocks any pending TUN read in
-        // tunReaderJob (read() throws), which lets the outer scope unwind.
+    private fun disposeSession() {
+        val old = scope
+        scope = null
+        old?.cancel()
+        // Unblock the cancelled loop's TUN reader before installing a replacement.
         try { vpnInterface?.close() } catch (_: Exception) {}
         vpnInterface = null
+        activeConfigId = null
+    }
 
+    private fun cleanup(startId: Int? = null) {
+        disposeSession()
         if (wakeLock?.isHeld == true) wakeLock?.release()
         wakeLock = null
 
         stopForeground(STOP_FOREGROUND_REMOVE)
         setStatus(ConnectionState.Disconnected)
-        stopSelf()
+        if (startId != null) stopSelfResult(startId)
     }
 
     // ─────────────────────────────────────────────────────────────────

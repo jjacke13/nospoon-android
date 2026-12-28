@@ -43,6 +43,7 @@ class MainActivity : AppCompatActivity(),
     companion object {
         const val VPN_REQUEST_CODE = 1
         const val NOTIFICATION_PERMISSION_CODE = 2
+        private const val STATE_PENDING_CONFIG = "pending_config_id"
         private const val STATE_SCAN_TARGET = "scan_target"
     }
 
@@ -56,12 +57,7 @@ class MainActivity : AppCompatActivity(),
     private lateinit var emptyState: View
     private lateinit var fabAdd: FloatingActionButton
 
-    // Connection state
-    private var isConnected = false
-    private var activeConfigId: String? = null
-
-    // Pending connection (waiting for VPN permission)
-    private var pendingConfig: VpnConfig? = null
+    private var pendingConfigId: String? = null
 
     // Once true, skip the rationale dialog before VpnService.prepare. Reset
     // on process death — first user gesture per launch re-explains.
@@ -120,6 +116,7 @@ class MainActivity : AppCompatActivity(),
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
 
+        pendingConfigId = savedInstanceState?.getString(STATE_PENDING_CONFIG)
         pendingScanTarget = savedInstanceState?.getString(STATE_SCAN_TARGET)?.let { name ->
             ConfigEditorBottomSheet.ScanTarget.entries.find { it.name == name }
         }
@@ -201,15 +198,8 @@ class MainActivity : AppCompatActivity(),
     // --- Config list callbacks ---
 
     override fun onConfigClick(config: VpnConfig) {
-        if (isConnected && activeConfigId == config.id) {
-            disconnect()
-        } else if (isConnected) {
-            disconnect()
-            pendingConfig = config
-            configList.postDelayed({ connectWithConfig(config) }, 500)
-        } else {
-            connectWithConfig(config)
-        }
+        if (ConnectionStateRepository.state.value.configId == config.id) disconnect()
+        else connectWithConfig(config)
     }
 
     override fun onConfigEdit(config: VpnConfig) {
@@ -231,7 +221,8 @@ class MainActivity : AppCompatActivity(),
 
     override fun onConfigDeleted(configId: String) {
         val deleted = repository.getById(configId) ?: return
-        if (activeConfigId == configId && isConnected) disconnect()
+        if (pendingConfigId == configId) pendingConfigId = null
+        if (ConnectionStateRepository.state.value.configId == configId) disconnect()
         repository.delete(configId)
         adapter.updateData(repository.loadAll())
         updateEmptyState()
@@ -278,6 +269,7 @@ class MainActivity : AppCompatActivity(),
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
+        outState.putString(STATE_PENDING_CONFIG, pendingConfigId)
         outState.putString(STATE_SCAN_TARGET, pendingScanTarget?.name)
         super.onSaveInstanceState(outState)
     }
@@ -298,7 +290,7 @@ class MainActivity : AppCompatActivity(),
     // --- VPN connection ---
 
     private fun connectWithConfig(config: VpnConfig) {
-        pendingConfig = config
+        pendingConfigId = config.id
         val intent = VpnService.prepare(this)
         if (intent == null) {
             startVpnService()
@@ -313,7 +305,7 @@ class MainActivity : AppCompatActivity(),
         MaterialAlertDialogBuilder(this)
             .setTitle(R.string.vpn_permission_title)
             .setMessage(R.string.vpn_permission_message)
-            .setNegativeButton(R.string.cancel) { _, _ -> pendingConfig = null }
+            .setNegativeButton(R.string.cancel) { _, _ -> pendingConfigId = null }
             .setPositiveButton(R.string.allow) { _, _ ->
                 vpnConsentExplained = true
                 startActivityForResult(intent, VPN_REQUEST_CODE)
@@ -329,53 +321,34 @@ class MainActivity : AppCompatActivity(),
         if (requestCode == VPN_REQUEST_CODE && resultCode == RESULT_OK) {
             startVpnService()
         } else if (requestCode == VPN_REQUEST_CODE) {
-            ConnectionStateRepository.update(
-                ConnectionState.Error(getString(R.string.vpn_permission_denied))
-            )
-            pendingConfig = null
+            Snackbar.make(findViewById(R.id.rootContainer), R.string.vpn_permission_denied, Snackbar.LENGTH_LONG).show()
+            pendingConfigId = null
         }
     }
 
     private fun startVpnService() {
-        val config = pendingConfig ?: return
-        activeConfigId = config.id
+        val id = pendingConfigId ?: return
+        pendingConfigId = null
+        val config = repository.getById(id) ?: return
 
         val intent = Intent(this, NospoonVpnService::class.java).apply {
             action = NospoonVpnService.ACTION_START
+            putExtra(NospoonVpnService.EXTRA_CONFIG_ID, id)
             putExtra(NospoonVpnService.EXTRA_CONFIG_JSON, config.toJson().toString())
         }
         startForegroundService(intent)
-
-        // Optimistic UI hint — the service will publish Connecting via the
-        // repository moments later, but pushing it here means the user sees
-        // "Connecting…" before the service starts emitting.
-        ConnectionStateRepository.update(ConnectionState.Connecting)
-        adapter.setConnectionState(activeConfigId, "connecting")
     }
 
     private fun disconnect() {
         startService(Intent(this, NospoonVpnService::class.java).apply {
             action = NospoonVpnService.ACTION_STOP
         })
-        isConnected = false
-        activeConfigId = null
-        pendingConfig = null
-        ConnectionStateRepository.update(ConnectionState.Disconnected)
-        adapter.setConnectionState(null, "disconnected")
+        pendingConfigId = null
     }
 
-    // --- UI updates ---
-
-    private fun updateConnectionUI(state: ConnectionState) {
-        isConnected = state is ConnectionState.Connected
-
-        // Reset active config on a hard disconnect so the row indicators
-        // clear and the next tap starts a fresh flow.
-        if (state is ConnectionState.Disconnected) {
-            activeConfigId = null
-        }
-
-        // Top status label — localized per state.
+    private fun updateConnectionUI(session: VpnSession) {
+        val (state, activeConfigId) = session
+        val name = activeConfigId?.let { repository.getById(it)?.displayName() }
         statusLabel.text = when (state) {
             is ConnectionState.Error -> state.message
             ConnectionState.Connected -> getString(R.string.status_connected)
@@ -389,7 +362,7 @@ class MainActivity : AppCompatActivity(),
             is ConnectionState.Connected -> {
                 statusIndicator.setBackgroundResource(R.drawable.circle_status_connected)
                 ViewCompat.setStateDescription(statusIndicator, getString(R.string.state_connected))
-                statusDetail.text = repository.getById(activeConfigId ?: "")?.displayName() ?: ""
+                statusDetail.text = name.orEmpty()
                 disconnectButton.text = getString(R.string.disconnect)
                 disconnectButton.visibility = View.VISIBLE
                 disconnectButton.setTextColor(getColor(R.color.status_error))
@@ -398,7 +371,7 @@ class MainActivity : AppCompatActivity(),
             is ConnectionState.Connecting, is ConnectionState.Reconnecting -> {
                 statusIndicator.setBackgroundResource(R.drawable.circle_status_connecting)
                 ViewCompat.setStateDescription(statusIndicator, getString(R.string.state_connecting))
-                statusDetail.text = getString(R.string.status_establishing_tunnel)
+                statusDetail.text = name ?: getString(R.string.status_establishing_tunnel)
                 disconnectButton.visibility = View.VISIBLE
                 disconnectButton.text = getString(R.string.cancel)
                 disconnectButton.setTextColor(getColor(R.color.status_connecting))
