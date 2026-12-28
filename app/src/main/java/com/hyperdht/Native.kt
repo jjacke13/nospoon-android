@@ -124,6 +124,10 @@ internal object Native {
         handle: Long, publicKey: ByteArray,
         onReply: PeerCallback?, onDone: DoneCallback?,
     ): Int
+    external fun findPeerTarget(
+        handle: Long, target: ByteArray,
+        onReply: PeerCallback?, onDone: DoneCallback?,
+    ): Int
     external fun lookup(
         handle: Long, target: ByteArray,
         onReply: PeerCallback?, onDone: DoneCallback?,
@@ -140,7 +144,15 @@ internal object Native {
         onDone: DoneCallback?,
     ): Int
 
+    external fun unannounceTarget(
+        handle: Long, target: ByteArray, pk: ByteArray, sk: ByteArray,
+        onDone: DoneCallback?,
+    ): Int
+
     // --- Misc ---
+    external fun queryStrerror(error: Int): String
+    external fun callStrerror(error: Int): String
+    external fun systemStrerror(error: Int): String
     external fun connectStrerror(error: Int): String
     external fun hash(data: ByteArray, out: ByteArray)
     external fun addNode(handle: Long, host: String, port: Int): Int

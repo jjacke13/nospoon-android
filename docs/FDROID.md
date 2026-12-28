@@ -18,14 +18,16 @@ it does not compile JNI. `.gitmodules` records public source URLs; Git links
 record exact commits. `fdroid/native-sources.json` pins NDK r27d
 (`27.3.13750724`).
 
-- `native/hyperdht`: hyperdht-cpp `5587e3f21b086beeb1fa8afdf3cfecc46e1623e5`
+- `native/hyperdht`: hyperdht-cpp `8a0ca87eff100197e973bfef468c2981b3e92171`
 - `native/hyperdht/deps/libudx`: nested module `759bf7641347f65a1896d4bc4c3b1606a459f466`
 - `native/libsodium`: libsodium 1.0.22 `77e1ce5d6dee871c49ef211222ba18ef0c486bda`
 - `native/libuv`: libuv 1.51.0 `5152db2cbfeb5582e9c27c5ea1dba2cd9e10759b`
 
 These are candidate build inputs, not evidence that this combination has
 passed runtime or security review. Keep libuv in the established 1.51.x line.
-All six app Kotlin wrappers must match the pinned native source exactly.
+All six Kotlin wrappers must match the pinned v0.7.0 source after applying
+`fdroid/patches/kotlin-stream-open.patch`. Remove this patch when updating
+to a release that includes the stream fix.
 The unused `Native.announce` declaration now matches that source too.
 
 ## Shared recipe
@@ -51,7 +53,7 @@ native binaries or host Java JNI headers are used.
 5. Gradle packages those exact bytes into an unsigned release APK. CI checks
    byte identity, the sole supported ABI, lack of signing and ZIP alignment.
 
-The patch changes `AttachCurrentThread` to take `JNIEnv**`, as required by
+The JNI header patch changes `AttachCurrentThread` to take `JNIEnv**`, as required by
 Android's NDK C++ headers. `GetEnv` still takes `void**`. It is intentionally
 an Android packaging patch; host OpenJDK headers have a different signature.
 The app-owned CMake driver avoids the native repo's prebuilt-wrapper target.
@@ -62,7 +64,7 @@ The app-owned CMake driver avoids the native repo's prebuilt-wrapper target.
 The CI artifact is verification material, not an input for F-Droid.
 
 `fdroid/metadata/com.nospoon.vpn.yml` is the build rehearsal metadata for
-version 0.1.4 / code 6. Its `v0.1.4` tag is reserved for release; the CI wrapper
+version 0.1.5 / code 7. The published `v0.1.4` tag still uses the previous HyperDHT pin. The CI wrapper
 tests a candidate by substituting the run's exact source SHA. For a new
 release, update the version/code and use its full validated SHA in fdroiddata.
 `subdir: app` is deliberate: F-Droid's Gradle APK discovery runs there, while
@@ -141,7 +143,7 @@ both. No signing keys, Play access or CI secrets are required by this job.
 
 Apply these checks to every distributed update, including Kotlin-only and UI
 changes. Development APKs use a separate debug key and are not release
-artifacts. The existing v0.1.3 tag and APK must remain unchanged.
+artifacts. Keep all published tags and APKs unchanged.
 
 1. **Prepare the source.** Increment `versionName` and `versionCode`, update
    the recipe, changelog, and versioned source/license links together. Review

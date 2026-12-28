@@ -166,6 +166,10 @@ fi
                                self.ndk, self.work, self.output)
 
     def test_preparation_repeats_and_rejects_drift(self):
+        # Reconstruct the unpatched release wrappers before the first preparation.
+        subprocess.run(["patch", "--batch", "--reverse", "--fuzz=0", "-p1",
+                        "-i", str(self.repo / "fdroid/patches/kotlin-stream-open.patch")],
+                       cwd=self.hyper, check=True, stdout=subprocess.PIPE)
         for _ in range(2):
             result = self.prepare()
             self.assertEqual(result.returncode, 0, result.stdout)

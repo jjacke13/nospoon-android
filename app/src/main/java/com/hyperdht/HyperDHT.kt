@@ -181,43 +181,96 @@ class HyperDHT(
      */
     suspend fun connect(remotePublicKey: ByteArray): Stream {
         require(remotePublicKey.size == 32) { "Public key must be 32 bytes" }
-        val deferred = CompletableDeferred<Stream>()
-
         val stream = Stream.createPending(handle, ::postToLoop)
         val onOpen = Runnable { stream.fireOpen() }
         val onData = DataCallback { data -> stream.fireData(data) }
         val onClose = Runnable { stream.fireClose() }
         stream.retainCallbacks(onOpen, onData, onClose)
 
-        val cb = ConnectCallback { error, streamHandle ->
-            if (error != 0) deferred.completeExceptionally(DhtException(error))
-            else {
-                stream.setHandle(streamHandle)
-                deferred.complete(stream)
+        return stream.awaitConnection { cb ->
+            onLoop {
+                val rc = Native.connectAndOpenStream(
+                    handle, remotePublicKey, onOpen, onData, onClose, cb)
+                Errors.checkCall(rc, "connect")
             }
         }
-
-        onLoop {
-            Native.connectAndOpenStream(
-                handle, remotePublicKey, onOpen, onData, onClose, cb)
-        }
-
-        return deferred.await()
     }
 
     // --- Server ---
 
     fun createServer(): Server = Server(Native.serverCreate(handle), handle, ::postToLoop)
 
+    // --- DHT queries ---
+
+    /** Find a peer by public key. Replies arrive on the DHT loop thread. */
+    suspend fun findPeer(publicKey: ByteArray, onReply: PeerCallback? = null) {
+        require(publicKey.size == 32) { "Public key must be 32 bytes" }
+        peerQuery("findPeer", publicKey, onReply, Native::findPeer)
+    }
+
+    /** Find a peer by an already-computed target, equivalent to JS hash: false. */
+    suspend fun findPeerTarget(target: ByteArray, onReply: PeerCallback? = null) {
+        require(target.size == 32) { "Target must be 32 bytes" }
+        peerQuery("findPeerTarget", target, onReply, Native::findPeerTarget)
+    }
+
+    /** Look up an exact 32-byte topic. Each callback receives one raw LOOKUP reply. */
+    suspend fun lookup(target: ByteArray, onReply: PeerCallback? = null) {
+        require(target.size == 32) { "Target must be 32 bytes" }
+        peerQuery("lookup", target, onReply, Native::lookup)
+    }
+
+    private suspend fun peerQuery(
+        operation: String,
+        key: ByteArray,
+        onReply: PeerCallback?,
+        submit: (Long, ByteArray, PeerCallback?, DoneCallback?) -> Int,
+    ) {
+        val deferred = CompletableDeferred<Unit>()
+        val done = DoneCallback { error ->
+            if (error != 0) deferred.completeExceptionally(
+                DhtException(error, "$operation: ${Errors.describeQuery(error)} ($error)"))
+            else deferred.complete(Unit)
+        }
+        onLoop {
+            check(!destroyed) { "HyperDHT is closed" }
+            Errors.checkCall(submit(handle, key, onReply, done), operation)
+        }
+        deferred.await()
+    }
+
+    /** Withdraw a signed announcement for this exact topic and await completion. */
+    suspend fun unannounceTarget(target: ByteArray, keyPair: KeyPair) {
+        require(target.size == 32) { "Target must be 32 bytes" }
+        require(keyPair.publicKey.size == 32) { "Public key must be 32 bytes" }
+        require(keyPair.secretKey.size == 64) { "Secret key must be 64 bytes" }
+        val deferred = CompletableDeferred<Unit>()
+        val done = DoneCallback { error ->
+            if (error != 0) deferred.completeExceptionally(
+                DhtException(error, "unannounceTarget: ${Errors.describeQuery(error)} ($error)"))
+            else deferred.complete(Unit)
+        }
+        onLoop {
+            check(!destroyed) { "HyperDHT is closed" }
+            val rc = Native.unannounceTarget(handle, target, keyPair.publicKey, keyPair.secretKey, done)
+            Errors.checkCall(rc, "unannounceTarget")
+        }
+        deferred.await()
+    }
+
     // --- Storage ---
 
     suspend fun immutablePut(value: ByteArray) {
         val deferred = CompletableDeferred<Unit>()
         val cb = DoneCallback { error ->
-            if (error != 0) deferred.completeExceptionally(DhtException(error))
+            if (error != 0) deferred.completeExceptionally(
+                DhtException(error, "immutablePut: ${Errors.describeQuery(error)} ($error)"))
             else deferred.complete(Unit)
         }
-        onLoop { Native.immutablePut(handle, value, cb) }
+        onLoop {
+            val rc = Native.immutablePut(handle, value, cb)
+            Errors.checkCall(rc, "immutablePut")
+        }
         deferred.await()
     }
 
@@ -226,20 +279,29 @@ class HyperDHT(
         val deferred = CompletableDeferred<ByteArray?>()
         var result: ByteArray? = null
         val valCb = ValueCallback { value -> result = value }
-        val doneCb = DoneCallback { _ -> deferred.complete(result) }
-        onLoop { Native.immutableGet(handle, target, valCb, doneCb) }
+        val doneCb = DoneCallback { error ->
+            if (error != 0) deferred.completeExceptionally(
+                DhtException(error, "immutableGet: ${Errors.describeQuery(error)} ($error)"))
+            else deferred.complete(result)
+        }
+        onLoop {
+            val rc = Native.immutableGet(handle, target, valCb, doneCb)
+            Errors.checkCall(rc, "immutableGet")
+        }
         return deferred.await()
     }
 
     suspend fun mutablePut(keyPair: KeyPair, value: ByteArray, seq: Long) {
         val deferred = CompletableDeferred<Unit>()
         val cb = DoneCallback { error ->
-            if (error != 0) deferred.completeExceptionally(DhtException(error))
+            if (error != 0) deferred.completeExceptionally(
+                DhtException(error, "mutablePut: ${Errors.describeQuery(error)} ($error)"))
             else deferred.complete(Unit)
         }
         onLoop {
-            Native.mutablePut(handle, keyPair.publicKey, keyPair.secretKey,
+            val rc = Native.mutablePut(handle, keyPair.publicKey, keyPair.secretKey,
                 value, seq, cb)
+            Errors.checkCall(rc, "mutablePut")
         }
         deferred.await()
     }
@@ -254,13 +316,16 @@ class HyperDHT(
 
     suspend fun addNode(host: String, port: Int) = onLoop {
         val rc = Native.addNode(handle, host, port)
-        if (rc != 0) throw DhtException(rc, "addNode failed: $rc")
+        Errors.checkCall(rc, "addNode")
     }
 
     suspend fun ping(host: String, port: Int): Boolean {
         val deferred = CompletableDeferred<Boolean>()
         val cb = PingCallback { success -> deferred.complete(success) }
-        onLoop { Native.ping(handle, host, port, cb) }
+        onLoop {
+            val rc = Native.ping(handle, host, port, cb)
+            Errors.checkCall(rc, "ping")
+        }
         return deferred.await()
     }
 

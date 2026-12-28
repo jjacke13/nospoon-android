@@ -1,7 +1,7 @@
 # Licenses and publication assets
 
-Reviewed on 2026-10-18; version 0.1.4 retains the same
-native revisions, Android runtime dependencies and license texts. The application is distributed
+Version 0.1.5 updates HyperDHT to v0.7.0 with a Kotlin stream fix.
+The libudx, libuv and libsodium revisions match nospoon 0.1.4. The application is distributed
 under GPL-3.0-only; [LICENSE](../LICENSE) contains the full text. Original
 project artwork and listing material use the same project license. Vendored
 components retain their own licenses and attribution notices.
@@ -10,7 +10,7 @@ components retain their own licenses and attribution notices.
 
 | Component | Revision or version | License evidence |
 |---|---|---|
-| hyperdht-cpp and Kotlin/JNI bindings | `5587e3f21b086beeb1fa8afdf3cfecc46e1623e5` | LGPL-3.0, upstream LICENSE |
+| hyperdht-cpp and Kotlin/JNI bindings | `8a0ca87eff100197e973bfef468c2981b3e92171` | LGPL-3.0, upstream LICENSE |
 | libudx | `759bf7641347f65a1896d4bc4c3b1606a459f466` | Apache-2.0 LICENSE/NOTICE; BSD-3-Clause windowed filters |
 | libsodium | `77e1ce5d6dee871c49ef211222ba18ef0c486bda` | ISC plus per-file BSD-2-Clause, permissive and CC0 notices |
 | libuv | `5152db2cbfeb5582e9c27c5ea1dba2cd9e10759b` | MIT LICENSE/LICENSE-extra; per-file ISC and BSD-2-Clause notices |
@@ -32,8 +32,8 @@ collections deliberately retain platform variants and code that the final
 linker may discard; they do not assert that every listed source is linked.
 
 For the statically linked LGPL library, source/relink directions identify the
-complete app and all pinned native repositories, toolchain and public patch.
-The JNI source patch carries a dated modification comment. Source availability
+complete app and all pinned native repositories, toolchain and public patches.
+The JNI header and Kotlin stream fixes are recorded in `fdroid/patches/`. Source availability
 and notice maintenance remain part of each release, including when pins change.
 
 ## Exact NDK notice provenance

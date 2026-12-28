@@ -31,9 +31,11 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.job
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.IOException
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -376,7 +378,7 @@ open class NospoonVpnService : VpnService() {
 
             if (s != null) {
                 try {
-                    s.awaitOpen()
+                    s.awaitTunnelOpen()
                     Log.i(TAG, "Stream open — encrypted tunnel established")
                     consecutiveFailures = 0
 
@@ -634,4 +636,9 @@ open class NospoonVpnService : VpnService() {
             Log.w(TAG, "serverSocketFd unavailable — protect skipped")
         }
     }
+}
+
+internal suspend fun Stream.awaitTunnelOpen(timeoutMs: Long = 30_000L) {
+    // Only our deadline is retryable. Disconnect and profile switches must still cancel.
+    withTimeoutOrNull(timeoutMs) { awaitOpen() } ?: throw IOException("Stream open timed out")
 }

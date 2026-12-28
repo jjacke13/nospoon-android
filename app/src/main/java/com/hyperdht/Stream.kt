@@ -1,5 +1,10 @@
 package com.hyperdht
 
+import java.io.IOException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.receiveAsFlow
@@ -14,27 +19,25 @@ import kotlin.coroutines.resume
  * from any other thread corrupts the handle queue and crashes in uv_run.
  */
 class Stream internal constructor(
-    private var handle: Long,
+    @Volatile private var handle: Long,
     private val dhtHandle: Long,
     private val connPtr: Long,
     private val postToLoop: (Runnable) -> Unit,
 ) {
-    private var closed = false
+    @Volatile private var closed = false
     @Volatile private var opened = false
-    private var openContinuation: kotlinx.coroutines.CancellableContinuation<Unit>? = null
+    private val ready = CompletableDeferred<Unit>()
 
     // Eagerly created channel — no data loss before collection.
     private val dataChannel = Channel<ByteArray>(Channel.UNLIMITED)
 
     /** True when the SecretStream header exchange is complete. */
-    val isOpen: Boolean get() = opened && handle != 0L
+    val isOpen: Boolean get() = opened && !closed && handle != 0L
 
     /** Suspend until the stream is open (header exchange complete). */
-    suspend fun awaitOpen(): Unit = suspendCancellableCoroutine { cont ->
-        synchronized(this) {
-            if (opened) { cont.resume(Unit); return@suspendCancellableCoroutine }
-            openContinuation = cont
-        }
+    suspend fun awaitOpen() {
+        ready.await()
+        if (closed) throw IOException("Stream closed while waiting for open")
     }
 
     /** Incoming data as a Flow. Collect to receive stream data. */
@@ -66,22 +69,30 @@ class Stream internal constructor(
      * all data callbacks complete before the channel shuts down.
      */
     fun close() {
-        if (closed) return
-        closed = true
-        if (handle != 0L) {
+        synchronized(this) {
+            if (closed) return
+            closed = true
+        }
+        failPendingOpen()
+        // Native close can free the pointer before this task runs.
+        postToLoop(Runnable {
             val h = handle
             handle = 0L
-            postToLoop(Runnable { Native.streamClose(h) })
-        }
+            if (h != 0L) Native.streamClose(h)
+        })
+    }
+
+    private fun failPendingOpen() {
+        if (!ready.isCompleted) ready.completeExceptionally(IOException("Stream closed before open"))
     }
 
     // Called from JNI on the libuv thread
     internal fun fireOpen() {
         synchronized(this) {
+            if (closed || opened) return
             opened = true
-            openContinuation?.resume(Unit)
-            openContinuation = null
         }
+        ready.complete(Unit)
     }
 
     internal fun fireData(bytes: ByteArray) {
@@ -89,8 +100,11 @@ class Stream internal constructor(
     }
 
     internal fun fireClose() {
-        closed = true
-        handle = 0L
+        synchronized(this) {
+            closed = true
+            handle = 0L
+        }
+        failPendingOpen()
         dataChannel.close()
         onCloseCallback?.invoke()
     }
@@ -101,7 +115,32 @@ class Stream internal constructor(
     @Suppress("unused")
     internal var _refs: Array<Any>? = null
 
-    internal fun setHandle(h: Long) { handle = h }
+    private fun setHandle(h: Long): Boolean = synchronized(this) {
+        if (closed || h == 0L || handle != 0L) return false
+        handle = h
+        true
+    }
+
+    internal suspend fun awaitConnection(start: suspend (ConnectCallback) -> Unit): Stream {
+        val result = CompletableDeferred<Stream>()
+        try {
+            start(ConnectCallback { error, h ->
+                when {
+                    error != 0 -> result.completeExceptionally(DhtException(error))
+                    setHandle(h) -> result.complete(this)
+                    else -> result.completeExceptionally(IOException("No live stream after connect"))
+                }
+            })
+            val connected = result.await()
+            currentCoroutineContext().ensureActive()
+            return connected
+        } catch (e: CancellationException) {
+            // Cancellation can win before the callback or while success is queued.
+            result.invokeOnCompletion { if (it == null) close() }
+            throw e
+        }
+    }
+
     internal fun retainCallbacks(vararg refs: Any) { _refs = arrayOf(*refs) }
 
     companion object {
@@ -124,8 +163,7 @@ class Stream internal constructor(
             val onClose = Runnable { stream.fireClose() }
 
             val handle = Native.streamOpen(dhtHandle, connPtr, onOpen, onData, onClose)
-            check(handle != 0L) { "Failed to open stream" }
-            stream.handle = handle
+            check(stream.setHandle(handle)) { "Failed to open stream" }
             stream._refs = arrayOf(onOpen, onData, onClose)
 
             return stream
